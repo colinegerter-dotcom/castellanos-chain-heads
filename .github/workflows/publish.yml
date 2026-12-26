@@ -1,0 +1,59 @@
+name: Publish a chain code
+
+# Adds one code (a SHA-256, 64 characters) to heads/<year>.txt. Started from
+# outside by the system that keeps the record. It uses only this repository's
+# built-in token: there is no secret here.
+#
+# The commit is made through GitHub's API on purpose. GitHub then signs it and
+# sets its time itself, so the date can't be chosen by whoever started the run.
+
+# It writes to the branch it was started on. Only the codes on main count, so a
+# trial run on another branch leaves no trace in the real list.
+
+on:
+  workflow_dispatch:
+    inputs:
+      chain_head:
+        description: "Newest chain code, 64 hexadecimal characters"
+        required: true
+
+# One at a time. If several wait, GitHub keeps the newest, which covers the others
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Commit the code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ inputs.chain_head }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # nothing but a code may ever be published. "tr" catches a second line, which grep alone would let through
+          [ "$(printf '%s' "$CODE" | tr -d '0-9a-f' | wc -c)" = 0 ] && [ "${#CODE}" = 64 ] || { echo "not a chain code"; exit 1; }
+          FILE="heads/$(date -u +%Y).txt"
+          URL="repos/$GITHUB_REPOSITORY/contents/$FILE"
+          for TRY in 1 2 3; do
+            : > old.txt; SHA=
+            if gh api "$URL?ref=$BRANCH" > reply.json 2> error.txt; then
+              SHA=$(jq -r .sha reply.json)
+              jq -r .content reply.json | base64 -d > old.txt
+            elif ! grep -q "HTTP 404" error.txt; then      # 404 = first code of the year; anything else is a failure
+              cat error.txt; sleep 5; continue
+            fi
+            if tail -n 1 old.txt | grep -q "$CODE"; then echo "already published"; exit 0; fi
+            { cat old.txt; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $CODE"; } > new.txt
+            jq -n --arg m "chain head $CODE" --arg s "$SHA" --arg b "$BRANCH" --rawfile f new.txt \
+              '{message: $m, branch: $b, content: ($f | @base64)} + (if $s == "" then {} else {sha: $s} end)' > body.json
+            if gh api -X PUT "$URL" --input body.json --jq .commit.sha; then exit 0; fi
+            sleep 5
+          done
+          echo "could not publish"; exit 1
